@@ -65,7 +65,7 @@ def _make_state(times, lasticecover_rows, thk_at_feature=None, analysis_frequenc
         t=np.asarray(times, dtype=float), lasticecover=lasticecover, icefree_cummulative=np.zeros_like(lasticecover),
         thk=thk, topg=np.tile(10.0 * np.arange(N_COLS), (N_ROWS, 1)),
         glacier_history=glacier_history, x=DX * np.arange(N_COLS), y=DX * np.arange(N_ROWS), dx=DX,
-        analysis_frequency=analysis_frequency, working_folder=".")
+        analysis_frequency=analysis_frequency, working_folder=".", debug_plots="all")
 
 
 def _row(pc_cat, pc_time="-"):

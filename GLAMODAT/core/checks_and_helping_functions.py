@@ -9,6 +9,8 @@ def check_and_set_analysis_parameters(state, params):
     state.end_time = params.get('end_time')
     state.analysis_frequency = params.get('analysis_frequency')
     state.output_saving_frequency = params.get('output_saving_frequency')
+    # debug figures of the distance search: "all" (every evaluation and point), "first" (one per feature), "none"
+    state.debug_plots = params.get('debug_plots', 'first')
 
     # go through the time steps from start_time to end_time and first check if they are inside the time of the model
     t_model_start = state.t.max()

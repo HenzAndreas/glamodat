@@ -103,8 +103,9 @@ def process_features(state, params):
                     if np.all(ice_thickness_through_time == 0):
                         pass  # horizontals and verticals are already filled with zeros or the distance value
 
-                    else:           
-                        plot_ice_thickness_through_time(working_dir=state.working_folder, times=state.t[ti_model:end_index_model+1], ice_thickness_through_time=ice_thickness_through_time, id=row.ID, row_index=index, feature_type=row.pc_cat, year_format=params.get('year_format'))
+                    else:  
+                        if state.debug_plots != 'none':         
+                            plot_ice_thickness_through_time(working_dir=state.working_folder, times=state.t[ti_model:end_index_model+1], ice_thickness_through_time=ice_thickness_through_time, id=row.ID, row_index=index, feature_type=row.pc_cat, year_format=params.get('year_format'))
                             
                         method = "look only twice per feature"   # like this, one feature is maximal looked at twice...                      
                         if method == "look at all time steps that have more ice": # this is the time consuming version, that was implemented first, that is why it is also hardcoded here.. you really need to look into the code if you want to have the full details
@@ -184,7 +185,9 @@ def _calculate_distance(state, ti, row, first_evaluation=False):
 
         i, j = int(np.round((coords[0] - min(state.x)) / state.dx)), int(np.round((coords[1] - min(state.y)) / state.dx))
 
-        return _distance_for_point(current_t, i, j, state, lasticecover, cumicefree, usurf, row, glacier_history, first_evaluation) # early return for point geometries
+        # determine if we should make a debug plot
+        make_plot = state.debug_plots == 'all' or (state.debug_plots == 'first' and first_evaluation)
+        return _distance_for_point(current_t, i, j, state, lasticecover, cumicefree, usurf, row, glacier_history, first_evaluation, make_plot)
     
     elif geometry.geom_type in ['Polygon', 'MultiPolygon']:
         # Generate points in the polygon
@@ -207,15 +210,16 @@ def _calculate_distance(state, ti, row, first_evaluation=False):
     horizontal_distances = []
     vertical_distances = []
 
-    for point in points_to_test:
+    for k, point in enumerate(points_to_test):
         coords = np.array(point.coords[0])
         # if coords is 3d, take only the x and y
         if len(coords) == 3:
             coords = coords[:2]
         i, j = int(np.round((coords[0] - min(state.x)) / state.dx)), int(np.round((coords[1] - min(state.y)) / state.dx))
         # print(i, j, coords)
-        # Calculate the score for this point
-        horizontal_distance, vertical_distance, sign_last_ice = _distance_for_point(current_t, i, j, state, lasticecover,cumicefree , usurf, row, glacier_history, first_evaluation)
+        # "first": only the first point of the first evaluation gets a figure
+        make_plot = state.debug_plots == 'all' or (state.debug_plots == 'first' and first_evaluation and k == 0)
+        horizontal_distance, vertical_distance, sign_last_ice = _distance_for_point(current_t, i, j, state, lasticecover, cumicefree, usurf, row, glacier_history, first_evaluation, make_plot)
         horizontal_distances.append(horizontal_distance)
         vertical_distances.append(vertical_distance)
 
@@ -304,7 +308,7 @@ def _special_case_met(state, row, current_t, last_ice, j, i):
                                    min_age, max_age, row['pc_cat'], row['pc_time'])
 
 
-def _distance_for_point(current_t, i, j, state, lasticecover, cumicefree, usurf, row, glacier_history, first_evaluation=False):
+def _distance_for_point(current_t, i, j, state, lasticecover, cumicefree, usurf, row, glacier_history, first_evaluation=False, make_plot=True):
     # Find the closest point in the state
 
     # check if this cell agrees
@@ -396,7 +400,8 @@ def _distance_for_point(current_t, i, j, state, lasticecover, cumicefree, usurf,
                 new_horizontal_distance = np.sqrt(ii**2 + jj**2) * state.dx
                 new_vertical_distance = abs(usurf_pad[cell_j, cell_i] - elevation)
 
-                plot_checked_cells(state.working_folder, last_ice_pad, cells_checked, state.dx, id, current_t, min_age, max_age, palcontext, pc_time, condition_met=True, distance=[new_horizontal_distance, new_vertical_distance])
+                if make_plot:
+                    plot_checked_cells(state.working_folder, last_ice_pad, cells_checked, state.dx, id, current_t, min_age, max_age, palcontext, pc_time, condition_met=True, distance=[new_horizontal_distance, new_vertical_distance])
 
                 return new_horizontal_distance, new_vertical_distance, np.sign(last_ice)  # give back the distances found
             
@@ -412,7 +417,8 @@ def _distance_for_point(current_t, i, j, state, lasticecover, cumicefree, usurf,
         #     for cell in checked_cells_real_coords:
         #         f.write(f"{int(cell[0])}, {int(cell[1])}\n")
         
-        plot_checked_cells(state.working_folder, last_ice_pad, cells_checked, state.dx, id, current_t, min_age, max_age, palcontext, pc_time, condition_met, distance)
+        if make_plot:
+            plot_checked_cells(state.working_folder, last_ice_pad, cells_checked, state.dx, id, current_t, min_age, max_age, palcontext, pc_time, condition_met, distance)
         return horizontal_distance, vertical_distance, sign_of_last_ice
 
 # get all cells around with 1 and look for the lowest value
