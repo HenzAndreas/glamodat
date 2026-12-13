@@ -10,6 +10,7 @@ from shapely import Point
 
 from GLAMODAT.core.distance_calculation_debug_plots import plot_checked_cells
 from GLAMODAT.core.distance_calculation_debug_plots import plot_ice_thickness_through_time
+from GLAMODAT.core.search_paths import max_search_distance as search_paths_max_distance, get_path, median_margin_distance
 
 
 def _frame_index(model_times, wanted_time, name, tolerance):
@@ -40,9 +41,16 @@ def process_features(state, params):
     end_index_model = _frame_index(state.t, state.end_time, "end_time", tolerance)
 
     times = state.t[start_index_model:end_index_model+1:int(state.analysis_frequency/state.output_saving_frequency)]
+    # model-frame index of each analysis frame (the same frames as times)
+    analysis_frames = np.arange(start_index_model, end_index_model + 1, int(state.analysis_frequency/state.output_saving_frequency))
 
     # We need now to add a np.array with the actuall scores (over time), there are as many scores and time steps as there are available in the model
     state.distance_array = np.nan * np.ones((number_of_features, len(times), 3))
+    # signed distance to the modelled ice margin (m) at every analysis frame, for every feature, whether it matches or
+    # not (+ = feature in front of the ice, - = under the ice; see search_paths.signed_margin_distance)
+    state.margin_distance_array = np.full((number_of_features, len(times)), np.nan)
+    # the same at the analysis frame at or just after min_age (the frame of the first evaluation of an ice margin)
+    state.margin_distance_at_min_age = np.full(number_of_features, np.nan)
 
     # find indices of these categories
     counter = 0    
@@ -60,12 +68,18 @@ def process_features(state, params):
         ti_comp = np.where(times <= row.min_age)[0][0]
         ti_model = np.where(state.t == times[ti_comp])[0][0]  # this is the index of the time step at or just after the min_age
 
+        # grid cells of the feature (1 for a point, up to 10 for a polygon / line), the same for all evaluations
+        start_cells = _start_cells(state, row['geometry'])
+        # signed distance to the ice margin at every analysis frame (median over the start cells)
+        state.margin_distance_array[index, :] = median_margin_distance(state, start_cells, analysis_frames)
+        state.margin_distance_at_min_age[index] = state.margin_distance_array[index, ti_comp]
+
             # cummulative exposure and cummulative ice cover can only be evaluated at the last time step, so we set ti_start_model to the last
         ti_model = end_index_model if row.pc_cat in ['bedrock exposure', 'ice cover'] else ti_model
         ti_comp = np.where(times <= state.t[ti_model])[0][0]  # also only update the last time step for this..
 
             # analyse it here right away
-        horizontal, vertical, sign_lastice = _calculate_distance(state, ti_model, row, first_evaluation=True)
+        horizontal, vertical, sign_lastice = _calculate_distance(state, ti_model, row, first_evaluation=True, start_cells=start_cells)
 
         # sign of lasticecover at the first evaluation (-1 ice free, +1 ice covered), only used by the old
         # "look at all time steps that have more ice" branch below. For polygons / lines it is the sign of the
@@ -119,7 +133,7 @@ def process_features(state, params):
                                     pass
                                 else:
                                         # ice free status changed, recalculate distances
-                                    horizontal, vertical, sign_lastice = _calculate_distance(state, future_ti_model, row)
+                                    horizontal, vertical, sign_lastice = _calculate_distance(state, future_ti_model, row, start_cells=start_cells)
 
                                         # if no ice before and this distance is not worse than before, we keep the old distance
                                     if sign_at_first_evaluation == -1.0 and horizontal <= horizontals[-1]:
@@ -134,7 +148,7 @@ def process_features(state, params):
                         else:
                                 # index of the most ice
                             most_ice_index = np.argmax(ice_thickness_through_time) + int(ti_model)
-                            horizontal, vertical, sign_lastice = _calculate_distance(state, most_ice_index, row)
+                            horizontal, vertical, sign_lastice = _calculate_distance(state, most_ice_index, row, start_cells=start_cells)
                                 
                                 # what comparison tool time is that? Here it could be not very exact, because we only save with the comparison tool resolution, not the model resolution...
                             ti_most_ice_comp = np.where(times <= state.t[most_ice_index])[0][0]
@@ -161,12 +175,42 @@ def process_features(state, params):
         state.distance_array[index, :, 2] = times
 
 
-def _calculate_distance(state, ti, row, first_evaluation=False):
+def _start_cells(state, geometry):
+    """Grid cells (j, i) where the distance of a feature is measured: the cell of a point, or up to 10 cells of a
+    polygon / line (spread as far apart as possible; the centroid if no point lies on the landform)."""
+    if geometry.geom_type == 'Point':
+        points = [geometry]
+    elif geometry.geom_type in ['Polygon', 'MultiPolygon']:
+        # Generate points in the polygon
+        points = _generate_points_in_polygon(geometry, state.dx)
+    elif geometry.geom_type in ['MultiLineString', 'LineString']:
+        # Generate points along the lines
+        points = _generate_points_on_lines(geometry, state.dx)
+    else:
+        raise ValueError(f"Unsupported geometry type: {geometry.geom_type}")
+
+    # for small polygons or lines we might not generate any points, then we fallback to the centroid of that landform
+    if not points:
+        print(f"No points generated for geometry type {geometry.geom_type}.")
+        points = [Point(geometry.centroid.x, geometry.centroid.y, 0)]  # Fallback to centroid if no points generated
+
+    cells = []
+    for point in points:
+        # x and y only (points can be 3-D)
+        coords = np.array(point.coords[0])
+        i, j = int(np.round((coords[0] - min(state.x)) / state.dx)), int(np.round((coords[1] - min(state.y)) / state.dx))
+        cells.append((j, i))
+    return cells
+
+
+def _calculate_distance(state, ti, row, first_evaluation=False, start_cells=None):
     """
     Calculate a distance to a fitting grid cell from the glacier model output.
 
     first_evaluation: True only for the first evaluation of a feature in process_features (frame just after min_age);
     only then the special case "last change after the window" is allowed (see _special_case_met).
+    start_cells: the cells of the feature from _start_cells (process_features computes them once per feature);
+    computed here if not given.
     """
     # save current timestep
     lasticecover = state.lasticecover[ti]
@@ -177,46 +221,20 @@ def _calculate_distance(state, ti, row, first_evaluation=False):
     current_t = state.t[ti]
 
     geometry = row['geometry']
+    if start_cells is None:
+        start_cells = _start_cells(state, geometry)
 
-    # check if geometry is point or polygon or multippolygon
+    # a point: one cell, its distance directly
     if geometry.geom_type == 'Point':
-        # If it's a point, we can directly use the coordinates
-        coords = np.array(geometry.coords[0])
-
-        i, j = int(np.round((coords[0] - min(state.x)) / state.dx)), int(np.round((coords[1] - min(state.y)) / state.dx))
-
+        j, i = start_cells[0]
         # determine if we should make a debug plot
         make_plot = state.debug_plots == 'all' or (state.debug_plots == 'first' and first_evaluation)
         return _distance_for_point(current_t, i, j, state, lasticecover, cumicefree, usurf, row, glacier_history, first_evaluation, make_plot)
-    
-    elif geometry.geom_type in ['Polygon', 'MultiPolygon']:
-        # Generate points in the polygon
-        points_to_test = _generate_points_in_polygon(geometry, state.dx)
 
-    elif geometry.geom_type in ['MultiLineString', 'LineString']:
-        # Generate points along the lines
-        points_to_test = _generate_points_on_lines(geometry, state.dx)
-
-    else:
-        raise ValueError(f"Unsupported geometry type: {geometry.geom_type}")    
-
-    # for small polygons or lines we might not generate any points, then we fallback to the centroid of that landform
-    if not points_to_test:
-        print(f"No points generated for geometry type {geometry.geom_type}.")
-        points_to_test = [Point(geometry.centroid.x, geometry.centroid.y, 0)]  # Fallback to centroid if no points generated
-
-
-    
     horizontal_distances = []
     vertical_distances = []
 
-    for k, point in enumerate(points_to_test):
-        coords = np.array(point.coords[0])
-        # if coords is 3d, take only the x and y
-        if len(coords) == 3:
-            coords = coords[:2]
-        i, j = int(np.round((coords[0] - min(state.x)) / state.dx)), int(np.round((coords[1] - min(state.y)) / state.dx))
-        # print(i, j, coords)
+    for k, (j, i) in enumerate(start_cells):
         # "first": only the first point of the first evaluation gets a figure
         make_plot = state.debug_plots == 'all' or (state.debug_plots == 'first' and first_evaluation and k == 0)
         horizontal_distance, vertical_distance, sign_last_ice = _distance_for_point(current_t, i, j, state, lasticecover, cumicefree, usurf, row, glacier_history, first_evaluation, make_plot)
@@ -226,12 +244,6 @@ def _calculate_distance(state, ti, row, first_evaluation=False):
     # median over all points of the polygon / line: a few points without a match (penalty) do not dominate
     median_horizontal_distance = np.nanmedian(horizontal_distances)
     median_vertical_distance = np.nanmedian(vertical_distances)
-
-    # id = row['ID']
-    # # make a txt file with the id as name, then the current time  as the first line with the time and then all the horizontal distances (not the vertical ones for now)
-    # with open(f'distances_{id}.txt', 'a') as f:
-    #     zeile = [current_t] + ['horizontal'] + horizontal_distances + ['vertical:'] + vertical_distances
-    #     f.write(','.join(map(str, zeile)) + '\n')
 
     return median_horizontal_distance, median_vertical_distance, np.sign(sign_last_ice) # return the median horizontal and vertical distance, and the sign of the last ice (positive for ice cover, negative for ice free)
 
@@ -332,7 +344,7 @@ def _distance_for_point(current_t, i, j, state, lasticecover, cumicefree, usurf,
     else:
     # we look for a bigger section, if any of the ages match, so i-1 to i+1 and j-1 to j+1, and increase the 1 
         # define maximum horizontal and vertical distance
-        max_search_distance = 5000  # maximum horizontal distance we search for a matching cell
+        max_search_distance = search_paths_max_distance  # maximum horizontal distance we search for a matching cell
         horizontal_distance = max_search_distance # penalty values
         vertical_distance = max_search_distance # penalty values
 
@@ -343,27 +355,12 @@ def _distance_for_point(current_t, i, j, state, lasticecover, cumicefree, usurf,
         jumped_over_icemargin = False
         sign_of_last_ice = np.sign(last_ice)
 
-        
         grid_cells_to_search = int(max_search_distance // state.dx)
-        # extract pad (padding with max distance)
-        last_ice_pad = lasticecover[max(j-grid_cells_to_search, 0):min(j+grid_cells_to_search+1, lasticecover.shape[0]),
-                    max(i-grid_cells_to_search, 0):min(i+grid_cells_to_search+1, lasticecover.shape[1])]
-        cum_ice_pad = cumicefree[max(j-grid_cells_to_search, 0):min(j+grid_cells_to_search+1, cumicefree.shape[0]),
-                    max(i-grid_cells_to_search, 0):min(i+grid_cells_to_search+1, cumicefree.shape[1])]
-        usurf_pad = usurf[max(j-grid_cells_to_search, 0):min(j+grid_cells_to_search+1, usurf.shape[0]),
-                max(i-grid_cells_to_search, 0):min(i+grid_cells_to_search+1, usurf.shape[1])]
-        glacier_history_pad = glacier_history[max(j-grid_cells_to_search, 0):min(j+grid_cells_to_search+1, glacier_history.shape[0]),
-                    max(i-grid_cells_to_search, 0):min(i+grid_cells_to_search+1, glacier_history.shape[1])]
-        x_pad = state.x[max(i-grid_cells_to_search, 0):min(i+grid_cells_to_search+1, state.x.shape[0])]
-        y_pad = state.y[max(j-grid_cells_to_search, 0):min(j+grid_cells_to_search+1, state.y.shape[0])]
-
-        starting_i = i - max(i - grid_cells_to_search, 0)
-        starting_j = j - max(j - grid_cells_to_search, 0)
-        assert last_ice == last_ice_pad[starting_j, starting_i], "Starting cell does not match."
-        cell_j = starting_j
-        cell_i = starting_i
-
-        cells_checked = [( cell_j, cell_i )]
+        # search window (pad) around the start cell, only for the debug figure; j0 / i0 = its first row / column
+        j0, i0 = max(j - grid_cells_to_search, 0), max(i - grid_cells_to_search, 0)
+        last_ice_pad = lasticecover[j0:j + grid_cells_to_search + 1, i0:i + grid_cells_to_search + 1]
+        # cells of the debug figure, in pad indices, starting with the start cell
+        cells_checked = [(j - j0, i - i0)]
 
         # if we are looking for the ice margin and are outside the ice, we have to go towards the ice (higher values of last ice)
         if palcontext == 'ice margin' and last_ice < current_t - min_age:
@@ -374,38 +371,33 @@ def _distance_for_point(current_t, i, j, state, lasticecover, cumicefree, usurf,
         else:
             search_for_higher_values = 1.0
 
-        # we look at the cells around the starting cell, in increasing distance
-        for distance in range(1, grid_cells_to_search*2):
+        # the search path along the glacier history (full-grid cells, traced once per start cell and direction, see
+        # search_paths.py); we follow it and stop at the first cell that matches
+        path_j, path_i = get_path(state, j, i, search_for_higher_values)
+        # cells checked in this run, per search direction (full grid), for the map of searched cells
+        searched = vars(state).setdefault("searched_cells", {}).setdefault(search_for_higher_values, set())
+        for cell_j, cell_i in zip(path_j, path_i):
+            cells_checked.append((cell_j - j0, cell_i - i0))
+            searched.add((int(cell_j), int(cell_i)))
 
-            # Recursive function to find the next cell to check
-            new_cell_j, new_cell_i = _propose_next_cell(glacier_history_pad.copy(), cell_j, cell_i, cells_checked, search_for_higher_values)
-            if new_cell_j is None or new_cell_i is None:
-                print("Reached boundary of the search area or no more cells to check.")
-                break
-
-            cell_j, cell_i = new_cell_j, new_cell_i
-            cells_checked.append((cell_j, cell_i))
-
-            last_ice = last_ice_pad[cell_j, cell_i]
-            # print(distance, last_ice)
+            last_ice = lasticecover[cell_j, cell_i]
             # check if we jumped over an icemargin
             if np.sign(last_ice) != sign_of_last_ice:
                 jumped_over_icemargin = True
-            # cell in the full grid (for the special case, which reads an earlier frame)
-            grid_j, grid_i = cell_j + max(j-grid_cells_to_search, 0), cell_i + max(i-grid_cells_to_search, 0)
-            if (_condition_met_for_palcontext(current_t, last_ice, cum_ice_pad[cell_j, cell_i], min_age, max_age, palcontext, pc_time, jumped_over_icemargin)
-                    or (first_evaluation and _special_case_met(state, row, current_t, last_ice, grid_j, grid_i))):
-                ii = cell_i - starting_i  # offset from center
-                jj = cell_j - starting_j
+            if (_condition_met_for_palcontext(current_t, last_ice, cumicefree[cell_j, cell_i], min_age, max_age, palcontext, pc_time, jumped_over_icemargin)
+                    or (first_evaluation and _special_case_met(state, row, current_t, last_ice, cell_j, cell_i))):
+                ii = cell_i - i  # offset from the start cell
+                jj = cell_j - j
                 new_horizontal_distance = np.sqrt(ii**2 + jj**2) * state.dx
-                new_vertical_distance = abs(usurf_pad[cell_j, cell_i] - elevation)
+                new_vertical_distance = abs(usurf[cell_j, cell_i] - elevation)
+                vars(state).setdefault("matched_cells", set()).add((int(cell_j), int(cell_i)))
 
                 if make_plot:
                     plot_checked_cells(state.working_folder, last_ice_pad, cells_checked, state.dx, id, current_t, min_age, max_age, palcontext, pc_time, condition_met=True, distance=[new_horizontal_distance, new_vertical_distance])
 
                 return new_horizontal_distance, new_vertical_distance, np.sign(last_ice)  # give back the distances found
-            
-        
+
+
         # if we reach here, no matching cell was found
         condition_met = False
         distance = [horizontal_distance, vertical_distance]
@@ -420,39 +412,6 @@ def _distance_for_point(current_t, i, j, state, lasticecover, cumicefree, usurf,
         if make_plot:
             plot_checked_cells(state.working_folder, last_ice_pad, cells_checked, state.dx, id, current_t, min_age, max_age, palcontext, pc_time, condition_met, distance)
         return horizontal_distance, vertical_distance, sign_of_last_ice
-
-# get all cells around with 1 and look for the lowest value
-def _propose_next_cell(pad, cell_j, cell_i, cells_checked, search_for_higher_values=1.0):
-    """
-    Propose the next cell to check based on the minimum value in the neighborhood.
-    If the proposed cell is already checked, recursively propose a new one.
-    """
-    # if all are checked, return None
-    
-    if np.mean(pad[cell_j-1:cell_j+2, cell_i-1:cell_i+2]) == 100000 * search_for_higher_values:
-        return None, None
-    
-
-    slice_2d = pad[cell_j-1:cell_j+2, cell_i-1:cell_i+2]* search_for_higher_values                    
-    min_indices = np.unravel_index(np.argmin(slice_2d, axis=None), slice_2d.shape)
-
-    di = min_indices[1] - 1
-    dj = min_indices[0] - 1
-    
-    new_cell_j = cell_j + dj
-    new_cell_i = cell_i + di
-
-    # Avoid going over the boundary
-    # the next cell needs a full 3x3 neighbourhood inside the pad (same limit on both sides)
-    if new_cell_j < 1 or new_cell_j >= pad.shape[0]-1 or new_cell_i < 1 or new_cell_i >= pad.shape[1]-1:
-        return None, None
-
-    # If the cell is already checked, propose a new one
-    if (new_cell_j, new_cell_i) in cells_checked:
-        pad[new_cell_j, new_cell_i] = 100000 * search_for_higher_values # Set to a high value to avoid picking it again
-        return _propose_next_cell(pad, cell_j, cell_i, cells_checked, search_for_higher_values=search_for_higher_values)
-
-    return new_cell_j, new_cell_i
 
 def _generate_points_in_polygon(polygon, grid_spacing):
     # Get the bounds of the polygon

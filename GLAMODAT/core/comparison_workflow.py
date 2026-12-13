@@ -12,6 +12,8 @@ from GLAMODAT.core.checks_and_helping_functions import (
     print_statements_of_run,
 )
 from GLAMODAT.core.distance_calculation import process_features
+from GLAMODAT.core.search_paths import load_search_paths, save_search_paths, search_paths_file
+from GLAMODAT.core.distance_calculation_debug_plots import plot_searched_cells
 from GLAMODAT.core.finalize_loading_features import finalize_loading_features
 from GLAMODAT.core.weights_calculation import calculate_weights
 from GLAMODAT.io.data_loader import (
@@ -63,7 +65,16 @@ def analyse_data(state, params):
     """Process prepared features and return aggregate comparison metrics."""
     number_of_features = len(state.features_to_score)
     check_and_set_analysis_parameters(state, params)
+    # search paths saved by earlier runs with the same glacier history (config key search_paths_file, optional)
+    paths_file = search_paths_file(params)
+    number_of_saved_paths = load_search_paths(state, paths_file)
     process_features(state, params)
+    # add the paths and save new once, traced in this run to the file
+    if len(vars(state).get("search_paths", {})) > number_of_saved_paths:
+        save_search_paths(state, paths_file)
+    # map of this run.. it is a good thing to get aware how the search paths work.. (always, also with debug_plots: none): the search paths, every cell the search checked and the
+    # matching cells it found
+    plot_searched_cells(state, os.path.join(state.working_folder, "searched_cells.png"))
 
     assert state.distance_array.shape[0] == len(state.features_to_score)
     assert number_of_features == len(state.features_to_score)
@@ -72,6 +83,9 @@ def analyse_data(state, params):
     save_features_and_distances(state)
     state.features_to_score["final_horizontal_distance"] = state.distance_array[:, -1, 0]
     state.features_to_score["final_vertical_distance"] = state.distance_array[:, -1, 1]
+    # signed distance to the modelled ice margin (m; + in front of the ice, - under the ice), at the frame at or just
+    # after min_age; the whole time series is in distance_per_feature/
+    state.features_to_score["margin_distance_at_min_age"] = state.margin_distance_at_min_age
     state.features_to_score.to_csv(
         os.path.join(state.working_folder, "features-to-score.txt"), index=False
     )

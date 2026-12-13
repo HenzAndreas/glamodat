@@ -44,12 +44,14 @@ def save_features_and_distances(state):
         # Add the time and score columns
         # time unit from the time convention of the run (years BP or years b2k), see data_loader.get_time_convention
         time_label = getattr(state, 'time_label', 'years')
-        lines.append(f"time ({time_label}),horizontal_distance (m),vertical_distance (m)")
+        lines.append(f"time ({time_label}),horizontal_distance (m),vertical_distance (m),signed_margin_distance (m)")
 
         # Add the score data
         distance_data = state.distance_array[i, :]  # Assuming score_array is 2D: (horizontal distance, vertical distance, time)
+        # signed distance to the ice margin per analysis frame (NaN if process_features did not compute it)
+        margin_data = vars(state).get('margin_distance_array', np.full(state.distance_array.shape[:2], np.nan))[i, :]
         for t in range(distance_data.shape[0]):
-            lines.append(f"{distance_data[t, 2]}, {distance_data[t, 0]}, {distance_data[t, 1]}")  # time, horizontal distance, vertical distance
+            lines.append(f"{distance_data[t, 2]}, {distance_data[t, 0]}, {distance_data[t, 1]}, {margin_data[t]}")  # time, horizontal distance, vertical distance, signed margin distance
 
         # Write to CSV
         csv_filename = os.path.join(subfolder, f"{i}_{feature_id}.csv")

@@ -16,6 +16,7 @@ Grid (same for all tests):
 - Model frames at ages 11100, 11050, 11000; the evaluated frame is 11000. Window [11040, 11540].
   lasticecover is given per column (the same in every row): negative = ice free since |value| years,
   positive = ice covered since value years (seen from the frame).
+  Tests written and adapted with the help of CLAUDE (2023-12-13)
 """
 
 import numpy as np
@@ -25,6 +26,7 @@ from shapely import Point
 from types import SimpleNamespace
 
 import GLAMODAT.core.distance_calculation as dc
+import GLAMODAT.core.search_paths as sp
 
 N_ROWS, N_COLS = 13, 21
 ROW, COL = 6, 10            # feature cell (full grid)
@@ -267,3 +269,97 @@ def test_process_features_most_ice_between_analysis_frames(search_path, no_thick
     state = _make_state(PF_TIMES, frames, thk_at_feature=[0, 0, 0, 30, 0])
     horizontal, vertical = _process(state, "ice free", "long-term deglaciation")
     np.testing.assert_array_equal(horizontal, [np.nan, 0.0, 1000.0])
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Stored search paths (search_paths.py) and the signed distance to the ice margin.
+# The path depends only on the glacier history, the start cell and the direction; the margin distance follows the same
+# path to the first cell where the ice state (lasticecover >= 0) differs from the start cell: + in front of the ice (feature ice
+# free, path towards the ice), - under the ice (path away from the ice).
+# ---------------------------------------------------------------------------------------------------------------------
+
+def _ice_from_column(first_ice_column):
+    """lasticecover of one frame: ice covered (+500) in all columns >= first_ice_column, ice free since 2000 years
+    (-2000) elsewhere (None = no ice)."""
+    lasticecover = np.full((N_ROWS, N_COLS), -2000.0)
+    if first_ice_column is not None:
+        lasticecover[:, first_ice_column:] = 500.0
+    return lasticecover
+
+
+def test_path_is_traced_once_and_stays_in_the_valley():
+    """Towards the ice (-1) the path goes east along the valley row, away from it (+1) west; a second request gives
+    the stored path (same object), not a new search."""
+    state = _state(now=_columns({}, default=-2000))
+    east_j, east_i = sp.get_path(state, ROW, COL, -1.0)
+    west_j, west_i = sp.get_path(state, ROW, COL, 1.0)
+    assert set(east_j) == {ROW} and list(east_i) == list(range(COL + 1, COL + 1 + len(east_i))) and len(east_i) >= 3
+    assert set(west_j) == {ROW} and list(west_i) == list(range(COL - 1, COL - 1 - len(west_i), -1))
+    assert sp.get_path(state, ROW, COL, -1.0)[0] is east_j
+
+
+def test_margin_distance_sign_in_front_of_and_under_the_ice():
+    """Feature ice free, ice from column 13 -> +3000 m; feature under ice, ice from column 9 (column 8 ice free) ->
+    -2000 m; no ice at all -> +inf (ice free, margin beyond the search distance)."""
+    state = _state(now=_columns({}, default=-2000))
+    state.lasticecover = np.stack([_ice_from_column(13), _ice_from_column(9), _ice_from_column(None)])
+    np.testing.assert_array_equal(sp.signed_margin_distance(state, ROW, COL, [0, 1, 2]), [3000.0, -2000.0, np.inf])
+
+
+def test_margin_distance_also_for_a_matching_feature(search_path, no_thickness_plot):
+    """process_features: the margin distance is computed at every analysis frame, also where the misfit is 0.
+    Ice from column 12 at 11100 (+2000), from column 11 at 11000 (+1000), from column 13 at 10900 (+3000). The feature
+    (ice free long-term, ice free since 2000 years -> match) gets 0 misfit, but a margin distance at every frame."""
+    state = _make_state(PF_TIMES, [_ice_from_column(c)[ROW] for c in [12, 12, 11, 11, 13]])
+    _process(state, "ice free", "long-term deglaciation")
+    # misfit from the frame at or just after min_age on (NaN before)
+    np.testing.assert_array_equal(state.distance_array[0, :, 0], [np.nan, 0.0, 0.0])
+    np.testing.assert_array_equal(state.margin_distance_array[0], [2000.0, 1000.0, 3000.0])
+    # the analysis frame at or just after min_age (11040) is 11000
+    assert state.margin_distance_at_min_age[0] == 1000.0
+
+
+def test_search_paths_saved_and_read_again(tmp_path):
+    """Paths written to the file are read back unchanged; with another glacier history they are not used."""
+    state = _state(now=_columns({}, default=-2000))
+    east = sp.get_path(state, ROW, COL, -1.0)
+    west = sp.get_path(state, ROW, COL, 1.0)
+    file = str(tmp_path / "search_paths.nc")
+    sp.save_search_paths(state, file)
+
+    same = _state(now=_columns({}, default=-2000))
+    assert sp.load_search_paths(same, file) == 2
+    for direction, (path_j, path_i) in [(-1.0, east), (1.0, west)]:
+        np.testing.assert_array_equal(same.search_paths[(ROW, COL, direction)][0], path_j)
+        np.testing.assert_array_equal(same.search_paths[(ROW, COL, direction)][1], path_i)
+
+    other = _state(now=_columns({}, default=-2000))
+    other.glacier_history = other.glacier_history * 2.0
+    assert sp.load_search_paths(other, file) == 0
+
+
+def test_searched_cells_are_recorded_and_mapped(tmp_path):
+    """The search records the cells it checked (per direction) and the matching cell; the map is written."""
+    from GLAMODAT.core.distance_calculation_debug_plots import plot_searched_cells
+    state = _state(now=_columns({COL: -1000, 11: -700, 12: -400, 13: -100}, default=-2000))
+    state.debug_plots = "none"
+    assert _run(state, _row("ice margin")) == (2000.0, 20.0, -1.0)
+    # towards the ice (east): columns 11 and 12 checked, match in 12
+    assert state.searched_cells == {-1.0: {(ROW, 11), (ROW, 12)}}
+    assert state.matched_cells == {(ROW, 12)}
+    state.features_to_score = pd.DataFrame({"geometry": [Point(COL * DX, ROW * DX)]})
+    plot_searched_cells(state, str(tmp_path / "searched_cells.png"))
+    assert (tmp_path / "searched_cells.png").exists()
+
+
+def test_path_steps_back_at_a_dead_end_and_ends_at_the_search_distance():
+    """Towards the ice (-1): the valley row rises east to a dead end at column 13 (NaN all around). The walk steps back
+    and goes north up column 11 (lower values, so it was not taken first). It ends before row 1, because (1, 11) is
+    hypot(5, 1) km = 5.1 km from the feature, more than the 5 km search distance."""
+    state = _state(now=_columns({}, default=-2000))
+    history = np.full((N_ROWS, N_COLS), np.nan)
+    history[ROW, COL:14] = [0.0, 1.0, 2.0, 3.0]     # start, then rising east to the dead end at column 13
+    history[1:ROW, 11] = 0.5                        # a side valley north from column 11
+    state.glacier_history = history
+    path_j, path_i = sp.trace_path(history, ROW, COL, -1.0, DX)
+    assert list(zip(path_j, path_i)) == [(ROW, 11), (ROW, 12), (ROW, 13), (5, 11), (4, 11), (3, 11), (2, 11)]

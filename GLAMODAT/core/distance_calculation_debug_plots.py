@@ -98,3 +98,73 @@ def get_cmap_for_icecover(n=256):
     cmap.colors[mid] = np.array([1.0, 1.0, 1.0, 1.0])  # white center
     return cmap
 
+
+
+def plot_searched_cells(state, png_file):
+    """One map of a run: glacier history, all features, the cells of all stored search paths (light) and the cells
+    the distance search actually checked in this run (strong), towards the ice, away from it or both, plus the cells
+    where it found a match. Probably can still be improved, but this is already a quite useful overview of how the search works."""
+    import geopandas as gpd
+    from matplotlib.patches import Patch
+    from matplotlib.lines import Line2D
+    from matplotlib.ticker import FuncFormatter
+
+    searched = vars(state).get("searched_cells", {})
+    matched = vars(state).get("matched_cells", set())
+    x, y = np.asarray(state.x), np.asarray(state.y)
+    fig, ax = plt.subplots(figsize=(10, 10 * len(y) / len(x) + 1))
+
+    # glacier history: high = ice stayed long (the search goes there for -1), low = ice-free early
+    image = ax.pcolormesh(x, y, np.asarray(state.glacier_history), cmap=cmc.grayC_r, shading='nearest')
+    fig.colorbar(image, ax=ax, shrink=0.7, label='Glacier history (-)')
+
+    # cell codes: 1 = towards the ice (-1), 2 = away from the ice (+1), 3 = both; 0 = none (transparent)
+    codes = {-1.0: 1, 1.0: 2}
+    colors = ['#D55E00', '#0072B2', '#CC79A7']
+    cell_cmap = mcolors.ListedColormap(colors)
+    # light: all cells of the stored paths (where the search would go if nothing matched)
+    on_path = np.zeros((len(y), len(x)), dtype=int)
+    for (start_j, start_i, direction), (path_j, path_i) in vars(state).get("search_paths", {}).items():
+        on_path[path_j, path_i] |= codes[direction]
+    ax.pcolormesh(x, y, np.ma.masked_equal(on_path, 0), cmap=cell_cmap, vmin=0.5, vmax=3.5, shading='nearest',
+                  alpha=0.3)
+    # strong: the cells checked in this run (until the match or the end of the path)
+    checked = np.zeros((len(y), len(x)), dtype=int)
+    for direction, code in codes.items():
+        for cell_j, cell_i in searched.get(direction, set()):
+            checked[cell_j, cell_i] |= code
+    ax.pcolormesh(x, y, np.ma.masked_equal(checked, 0), cmap=cell_cmap, vmin=0.5, vmax=3.5, shading='nearest')
+    if matched:
+        ax.scatter([x[i] for j, i in matched], [y[j] for j, i in matched], s=10, marker='x', color='red',
+                   linewidths=0.8, zorder=5)
+
+    # the features themselves (points, lines and polygons)
+    features = vars(state).get('features_to_score')
+    if features is not None and len(features) > 0:
+        gpd.GeoSeries(list(features['geometry'])).plot(ax=ax, facecolor='none', edgecolor='k', linewidth=0.8,
+                                                       markersize=12, zorder=4)
+
+    # axes in km
+    km = FuncFormatter(lambda value, _: f"{value / 1000:.0f}")
+    ax.xaxis.set_major_formatter(km)
+    ax.yaxis.set_major_formatter(km)
+    ax.set_xlabel('x (km)')
+    ax.set_ylabel('y (km)')
+    ax.set_aspect('equal')
+    ax.set_xlim(x.min(), x.max())
+    ax.set_ylim(y.min(), y.max())
+    legend = [Patch(color=colors[0], label='towards the ice (-1)'),
+              Patch(color=colors[1], label='away from the ice (+1)'),
+              Patch(color=colors[2], label='both directions'),
+              Patch(facecolor='none', edgecolor='none', label='light: whole path, strong: checked'),
+              Line2D([], [], marker='x', color='red', linestyle='none', label='matching cell found'),
+              Line2D([], [], marker='o', color='k', linestyle='none', markersize=3, label='feature')]
+    ax.legend(handles=legend, loc='upper right', fontsize=8)
+    n_checked = int((checked > 0).sum())
+    ax.set_title(f'Search paths: {int((on_path > 0).sum())} cells on the paths, {n_checked} checked in this run, '
+                 f'{len(matched)} matching cells')
+
+    os.makedirs(os.path.dirname(os.path.abspath(png_file)), exist_ok=True)
+    fig.savefig(png_file, dpi=200, bbox_inches='tight')
+    plt.close(fig)
+    print(f"Saved the map of searched cells to {png_file}")
