@@ -489,3 +489,110 @@ def plot_icemargins_with_landforms(state, save_fig=True, show_fig=False):
     if save_fig:
         plt.savefig(f"{state.working_folder}/icemargins_with_landforms.svg", bbox_inches='tight')
 
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Distance of each feature to the modelled ice margin (added December 2026)
+# The modelled ice margin is the horizontal line at 0; + = feature in front of the ice, - = feature under the ice.
+# Uses column 4 of distance_per_feature/*.csv (signed_margin_distance, m; +-inf = margin beyond the search distance).
+# ---------------------------------------------------------------------------------------------------------------------
+
+def deciding_margin_distance(row, times, margin_distance):
+    """The signed margin distance (m) that decides the fit of a feature, and its time (b2k); (nan, nan) for bedrock
+    exposure. times in years b2k (descending), margin_distance at these times.
+
+    ice margin:  closest approach within the age window (smallest |d|)
+    ice free:    farthest in front of the ice within the window (largest d; + if ice free at any time in the window),
+                 for both ice-free interval and long-term deglaciation (staying ice free later is not shown)
+    ice cover:   closest to being ice free from min_age to the end (largest d; must stay ice covered)
+    """
+    if row.pc_cat not in ['ice margin', 'ice free', 'ice cover']:
+        return np.nan, np.nan
+    in_window = (times <= row.max_age) & (times >= row.min_age)
+    # window narrower than the analysis frequency: the frame closest to the window centre
+    if not in_window.any():
+        in_window = np.abs(times - (row.min_age + row.max_age) / 2) == np.abs(times - (row.min_age + row.max_age) / 2).min()
+    after_min_age = times <= row.min_age
+    if row.pc_cat == 'ice margin':
+        frames, pick = in_window, lambda d: np.abs(d)
+    elif row.pc_cat == 'ice free':
+        frames, pick = in_window, lambda d: -d
+    else:  # ice cover
+        frames, pick = after_min_age | in_window, lambda d: -d
+    candidates = np.where(frames & ~np.isnan(margin_distance))[0]
+    if len(candidates) == 0:
+        return np.nan, np.nan
+    # frame where pick() is smallest, i.e. the deciding frame of this category
+    best = candidates[np.argmin(pick(margin_distance[candidates]))]
+    return margin_distance[best], times[best]
+
+
+def plot_margin_distance_over_time(folderpath, distances, features, evaluation_timeframe, search_distance=5000.0,
+                                   split_age=2000.0):
+    """One marker per feature at its age (age range as horizontal bar), at the deciding signed distance to the modelled
+    ice margin (line at 0); thin line = the distance through the age window.
+    Bedrock exposure is left out (cumulative exposure, no margin position). Two panels if there are
+    features older and younger than split_age (years b2k): left in ka b2k, right in years b2k."""
+    times = distances[0, :, 0]
+    # marker and colour per category (Okabe-Ito colours, colorblind safe)
+    style = {'ice margin': dict(marker='o', color='#000000'),
+             'ice free': dict(marker='^', color='#D55E00'),
+             'ice cover': dict(marker='v', color='#0072B2')}
+    # distance (km) where features with the margin beyond the search distance are drawn
+    edge_km = search_distance / 1000 * 1.08
+    use = features.pc_cat.isin(style.keys()).to_numpy()
+    if not use.any():
+        print("No ice margin, ice free or ice cover features: no margin distance plot.")
+        return
+
+    # panels: old features in ka b2k, young ones in years b2k
+    old = use & (features.max_age.to_numpy() > split_age)
+    young = use & (features.max_age.to_numpy() <= split_age)
+    panels = [(old, 1000.0, 'ka b2k'), (young, 1.0, 'years b2k')]
+    panels = [p for p in panels if p[0].any()]
+    fig, axes = plt.subplots(1, len(panels), figsize=(4.5 * len(panels) + 1, 4.5), sharey=True, squeeze=False,
+                             gridspec_kw=dict(wspace=0.08))
+    for ax, (in_panel, unit, label) in zip(axes[0], panels):
+        # x range: the age ranges of the features in this panel, plus 5 %
+        lo, hi = features.min_age[in_panel].min(), features.max_age[in_panel].max()
+        pad = 0.05 * (hi - lo)
+        # in front of the ice / under the ice, as shaded background
+        ax.axhspan(0, edge_km + 0.5, color='#D55E00', alpha=0.05, lw=0)
+        ax.axhspan(-edge_km - 0.5, 0, color='#0072B2', alpha=0.05, lw=0)
+        ax.axhline(0, color='k', lw=1.2)
+        for edge in [search_distance / 1000, -search_distance / 1000]:
+            ax.axhline(edge, color='gray', lw=0.6, ls=':')
+        for k in np.flatnonzero(in_panel):
+            row = features.iloc[k]
+            d = distances[k, :, 3]
+            value, _ = deciding_margin_distance(row, times, d)
+            if np.isnan(value):
+                continue
+            s = style[row.pc_cat]
+            # distance (km) with the margin beyond the search distance put at the edge of the plot
+            d_km = np.clip(d / 1000, -edge_km, edge_km)
+            y = float(np.clip(value / 1000, -edge_km, edge_km))
+            in_window = (times <= row.max_age) & (times >= row.min_age)
+            ax.plot(times[in_window] / unit, d_km[in_window], color=s['color'], lw=0.6, alpha=0.35)
+            ax.plot([row.max_age / unit, row.min_age / unit], [y, y], color=s['color'], lw=1.0, alpha=0.8)
+            ax.plot((row.min_age + row.max_age) / 2 / unit, y, ls='none', ms=6, mew=0.6, marker=s['marker'],
+                    mec='white', mfc=s['color'], zorder=3)
+        ax.set_xlim((hi + pad) / unit, (lo - pad) / unit)
+        ax.set_xlabel(f'Age ({label})')
+        ax.spines[['top', 'right']].set_visible(False)
+    ax0 = axes[0, 0]
+    ax0.set_ylim(-edge_km - 0.3, edge_km + 0.3)
+    ax0.set_ylabel('Distance to modelled ice margin (km)')
+    # side labels right of the last panel, beside the shaded halves
+    ax_last = axes[0, -1]
+    ax_last.text(1.02, 0.75, 'in front of the ice', transform=ax_last.transAxes, rotation=270, va='center', fontsize=8,
+                 color='#D55E00')
+    ax_last.text(1.02, 0.25, 'under the ice', transform=ax_last.transAxes, rotation=270, va='center', fontsize=8,
+                 color='#0072B2')
+    # legend: categories, search distance
+    handles = [plt.Line2D([], [], ls='none', mfc=s['color'], mec=s['color'], label=cat, marker=s['marker'])
+               for cat, s in style.items() if (features.pc_cat[use] == cat).any()]
+    handles += [plt.Line2D([], [], color='gray', lw=0.6, ls=':', label=f'search distance ({search_distance/1000:g} km)')]
+    axes[0, -1].legend(handles=handles, fontsize=7, loc='lower right', frameon=False)
+    plt.savefig(f"{folderpath}/margin_distance_over_time.png", bbox_inches='tight', dpi=200)
+    plt.close(fig)
