@@ -497,17 +497,26 @@ def plot_icemargins_with_landforms(state, save_fig=True, show_fig=False):
 # Uses column 4 of distance_per_feature/*.csv (signed_margin_distance, m; +-inf = margin beyond the search distance).
 # ---------------------------------------------------------------------------------------------------------------------
 
+def _is_long_term_ice_free(row):
+    """Ice free, long-term deglaciation (also '' and '-'): must be ice free from min_age on and stay ice free."""
+    return row.pc_cat == 'ice free' and row.pc_time != 'ice-free interval'
+
+
 def deciding_margin_distance(row, times, margin_distance):
     """The signed margin distance (m) that decides the fit of a feature, and its time (b2k); (nan, nan) for bedrock
     exposure. times in years b2k (descending), margin_distance at these times.
 
-    ice margin:  closest approach within the age window (smallest |d|)
-    ice free:    farthest in front of the ice within the window (largest d; + if ice free at any time in the window),
-                 for both ice-free interval and long-term deglaciation (staying ice free later is not shown)
-    ice cover:   closest to being ice free from min_age to the end (largest d; must stay ice covered)
+    ice margin:             closest approach within the age window (smallest |d|)
+    ice-free interval:      farthest in front of the ice within the window (largest d; + if ice free at any time then)
+    ice free, long-term:    at the first evaluation (analysis frame at or just after min_age); staying ice free later
+                            is shown separately (overrun_after_min_age)
+    ice cover:              closest to being ice free from min_age to the end (largest d; must stay ice covered)
     """
     if row.pc_cat not in ['ice margin', 'ice free', 'ice cover']:
         return np.nan, np.nan
+    if _is_long_term_ice_free(row):
+        first = np.flatnonzero(times <= row.min_age)[0]
+        return margin_distance[first], times[first]
     in_window = (times <= row.max_age) & (times >= row.min_age)
     # window narrower than the analysis frequency: the frame closest to the window centre
     if not in_window.any():
@@ -528,11 +537,15 @@ def deciding_margin_distance(row, times, margin_distance):
 
 
 def plot_margin_distance_over_time(folderpath, distances, features, evaluation_timeframe, search_distance=5000.0,
-                                   split_age=2000.0):
-    """One marker per feature at its age (age range as horizontal bar), at the deciding signed distance to the modelled
-    ice margin (line at 0); thin line = the distance through the age window.
-    Bedrock exposure is left out (cumulative exposure, no margin position). Two panels if there are
-    features older and younger than split_age (years b2k): left in ka b2k, right in years b2k."""
+                                   split_age=2000.0, show_margin_overrun=False):
+    """One marker per feature at the deciding signed distance to the modelled ice margin (line at 0), age range as
+    horizontal bar. Ice margin, ice-free interval and ice cover: marker
+    at the middle of the age range. Long-term ice free: marker at min_age (first evaluation), then a dashed line to the
+    end of the run (must stay ice free); where the site is overrun later, the distance (below 0) is drawn as a solid
+    line, with an open marker at the deepest overrun. Bedrock exposure is left out (cumulative exposure, no margin
+    position). Two panels if there are features older and younger than split_age (years b2k): left in ka b2k, right in
+    years b2k. show_margin_overrun: also for ice margins a dashed line from min_age on and the overrun dips (saved as
+    margin_distance_over_time_overrun.png; without: margin_distance_over_time.png)."""
     times = distances[0, :, 0]
     # marker and colour per category (Okabe-Ito colours, colorblind safe)
     style = {'ice margin': dict(marker='o', color='#000000'),
@@ -553,33 +566,60 @@ def plot_margin_distance_over_time(folderpath, distances, features, evaluation_t
     fig, axes = plt.subplots(1, len(panels), figsize=(4.5 * len(panels) + 1, 4.5), sharey=True, squeeze=False,
                              gridspec_kw=dict(wspace=0.08))
     for ax, (in_panel, unit, label) in zip(axes[0], panels):
-        # x range: the age ranges of the features in this panel, plus 5 %
+        # x range: the age ranges of the features in this panel, plus 5 %; set first, so lines that continue into the
+        # next panel (long-term ice free) are cut at the panel edge
         lo, hi = features.min_age[in_panel].min(), features.max_age[in_panel].max()
         pad = 0.05 * (hi - lo)
+        ax.set_xlim((hi + pad) / unit, (lo - pad) / unit)
         # in front of the ice / under the ice, as shaded background
         ax.axhspan(0, edge_km + 0.5, color='#D55E00', alpha=0.05, lw=0)
         ax.axhspan(-edge_km - 0.5, 0, color='#0072B2', alpha=0.05, lw=0)
         ax.axhline(0, color='k', lw=1.2)
         for edge in [search_distance / 1000, -search_distance / 1000]:
             ax.axhline(edge, color='gray', lw=0.6, ls=':')
-        for k in np.flatnonzero(in_panel):
-            row = features.iloc[k]
-            d = distances[k, :, 3]
-            value, _ = deciding_margin_distance(row, times, d)
-            if np.isnan(value):
-                continue
-            s = style[row.pc_cat]
-            # distance (km) with the margin beyond the search distance put at the edge of the plot
-            d_km = np.clip(d / 1000, -edge_km, edge_km)
-            y = float(np.clip(value / 1000, -edge_km, edge_km))
-            in_window = (times <= row.max_age) & (times >= row.min_age)
-            ax.plot(times[in_window] / unit, d_km[in_window], color=s['color'], lw=0.6, alpha=0.35)
-            ax.plot([row.max_age / unit, row.min_age / unit], [y, y], color=s['color'], lw=1.0, alpha=0.8)
-            ax.plot((row.min_age + row.max_age) / 2 / unit, y, ls='none', ms=6, mew=0.6, marker=s['marker'],
-                    mec='white', mfc=s['color'], zorder=3)
-        ax.set_xlim((hi + pad) / unit, (lo - pad) / unit)
         ax.set_xlabel(f'Age ({label})')
         ax.spines[['top', 'right']].set_visible(False)
+
+    for k in np.flatnonzero(use):
+        row = features.iloc[k]
+        d = distances[k, :, 3]
+        value, _ = deciding_margin_distance(row, times, d)
+        if np.isnan(value):
+            continue
+        s = style[row.pc_cat]
+        # distance (km) with the margin beyond the search distance put at the edge of the plot
+        d_km = np.clip(d / 1000, -edge_km, edge_km)
+        y = float(np.clip(value / 1000, -edge_km, edge_km))
+        long_term = _is_long_term_ice_free(row)
+        x_marker = row.min_age if long_term else (row.min_age + row.max_age) / 2
+        # features that must not be overrun after min_age: long-term ice free (only if it fits at min_age), and ice
+        # margins if show_margin_overrun (always: the score counts an overrun after the window)
+        check_overrun = long_term or (show_margin_overrun and row.pc_cat == 'ice margin')
+        fits_first = value >= 0 if long_term else True
+        # the panel of the feature (by its age), and for long-term ice free also the later panels
+        home = 0 if (len(panels) == 1 or row.max_age > split_age) else 1
+        for p, (ax, (_, unit, _)) in enumerate(zip(axes[0], panels)):
+            if p == home:
+                ax.plot([row.max_age / unit, row.min_age / unit], [y, y], color=s['color'], lw=1.0, alpha=0.8)
+                ax.plot(x_marker / unit, y, ls='none', ms=6, mew=0.6, marker=s['marker'], mec='white',
+                        mfc=s['color'], zorder=3)
+            if check_overrun and p >= home:
+                after = times <= row.min_age
+                # must stay ice free / not be overrun: dashed line from min_age to the end of the run
+                ax.plot([row.min_age / unit, times[-1] / unit], [y, y], color=s['color'], lw=0.7, ls='--', alpha=0.35)
+                # overrun later: the distance where it is below 0 (site under the ice), solid
+                overrun = after & (d < 0) & fits_first
+                ax.plot(times / unit, np.where(overrun, d_km, np.nan), color=s['color'], lw=1.0)
+                # each overrun period hangs from the dashed line: vertical drop at its first and last frame
+                periods = np.split(np.flatnonzero(overrun), np.flatnonzero(np.diff(np.flatnonzero(overrun)) > 1) + 1)
+                for period in [q for q in periods if len(q) > 0]:
+                    for edge in [period[0], period[-1]]:
+                        ax.plot([times[edge] / unit] * 2, [y, d_km[edge]], color=s['color'], lw=1.0)
+                if overrun.any():
+                    deepest = np.flatnonzero(overrun)[np.argmin(d[overrun])]
+                    ax.plot(times[deepest] / unit, d_km[deepest], ls='none', ms=6, mew=1.0, marker=s['marker'],
+                            mec=s['color'], mfc='white', zorder=3)
+
     ax0 = axes[0, 0]
     ax0.set_ylim(-edge_km - 0.3, edge_km + 0.3)
     ax0.set_ylabel('Distance to modelled ice margin (km)')
@@ -589,10 +629,15 @@ def plot_margin_distance_over_time(folderpath, distances, features, evaluation_t
                  color='#D55E00')
     ax_last.text(1.02, 0.25, 'under the ice', transform=ax_last.transAxes, rotation=270, va='center', fontsize=8,
                  color='#0072B2')
-    # legend: categories, search distance
+    # legend: categories, long-term ice free after min_age, search distance
     handles = [plt.Line2D([], [], ls='none', mfc=s['color'], mec=s['color'], label=cat, marker=s['marker'])
                for cat, s in style.items() if (features.pc_cat[use] == cat).any()]
+    if any(_is_long_term_ice_free(features.iloc[k]) for k in np.flatnonzero(use)) or show_margin_overrun:
+        handles += [plt.Line2D([], [], color='gray', lw=0.7, ls='--', alpha=0.6, label='after min_age: must not be overrun'),
+                    plt.Line2D([], [], color='gray', lw=1.0, marker='o', mfc='white', mec='gray',
+                               label='overrun later (deepest)')]
     handles += [plt.Line2D([], [], color='gray', lw=0.6, ls=':', label=f'search distance ({search_distance/1000:g} km)')]
     axes[0, -1].legend(handles=handles, fontsize=7, loc='lower right', frameon=False)
-    plt.savefig(f"{folderpath}/margin_distance_over_time.png", bbox_inches='tight', dpi=200)
+    name = "margin_distance_over_time_overrun" if show_margin_overrun else "margin_distance_over_time"
+    plt.savefig(f"{folderpath}/{name}.png", bbox_inches='tight', dpi=200)
     plt.close(fig)

@@ -21,6 +21,8 @@ def do_all_plots(folderpath, evaluation_timeframe, params):
                                       time_label=get_time_convention(params)[2])
     # signed distance of each feature to the modelled ice margin (main evaluation plot)
     plot_margin_distance_over_time(folderpath, distances_tensor, metadata, evaluation_timeframe)
+    # the same with overrun ice margins after their age window (more detail)
+    plot_margin_distance_over_time(folderpath, distances_tensor, metadata, evaluation_timeframe, show_margin_overrun=True)
 
 if __name__ == "__main__":
     # example usage
