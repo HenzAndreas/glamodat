@@ -81,12 +81,6 @@ def process_features(state, params):
             # analyse it here right away
         horizontal, vertical, sign_lastice = _calculate_distance(state, ti_model, row, first_evaluation=True, start_cells=start_cells)
 
-        # sign of lasticecover at the first evaluation (-1 ice free, +1 ice covered), only used by the old
-        # "look at all time steps that have more ice" branch below. For polygons / lines it is the sign of the
-        # last point only, so if that branch is switched on again, a polygon-safe criterion would be
-        # max(horizontal, horizontals[-1]) or ice_thickness_through_time[0] == 0 (midpoint).
-        sign_at_first_evaluation = sign_lastice
-
             # for ice margins we have to check once where the ice margin was at the moment when the boulder should have been deposited, after that we only have to check if the icefree status did not change
         if row.pc_cat in ['ice margin', 'ice free', 'ice cover']:
                 # if this feature is matching at this time step, we need later on to check if the ice free status is actually staying ice free
@@ -103,7 +97,6 @@ def process_features(state, params):
             if row.pc_cat == 'ice cover':
                 pass  # ice cover is only evaluated at the last frame (ti_model = end), there is no later frame to check
             else:
-                current_ice_thickness = state.thk[ti_model, j, i]
                     
                     # if there is a very special case, where we have an ice free date that is later ice covered, we only evaluate the distance at the min_age time
                 if row.pc_cat == 'ice free' and row.pc_time == 'ice-free interval' and np.any(ice_thickness_through_time > 0):
@@ -113,49 +106,28 @@ def process_features(state, params):
                     print(f"Warning: This feature {row['ID']} - {row['pc_time']} has a ice-free interval time perspective, but it is ice free at the min_age time and later is not ice covered anymore, so there is a to short ice extent later.. however, will not go into the objective evaluation.")
                     pass
                 else: # for all other cases, it should not be ice covered later on.
-                        # if everything is zero, we can just fill in the rest with zeros
-                    if np.all(ice_thickness_through_time == 0):
-                        pass  # horizontals and verticals are already filled with zeros or the distance value
-
-                    else:  
-                        if state.debug_plots != 'none':         
-                            plot_ice_thickness_through_time(working_dir=state.working_folder, times=state.t[ti_model:end_index_model+1], ice_thickness_through_time=ice_thickness_through_time, id=row.ID, row_index=index, feature_type=row.pc_cat, year_format=params.get('year_format'))
-                            
-                        method = "look only twice per feature"   # like this, one feature is maximal looked at twice...                      
-                        if method == "look at all time steps that have more ice": # this is the time consuming version, that was implemented first, that is why it is also hardcoded here.. you really need to look into the code if you want to have the full details
-                            for time_frame in times[ti_comp+1:]:
-                                future_ti_comp = np.where(times == time_frame)[0][0]
-                                future_ti_model = np.where(state.t == time_frame)[0][0]
-                                future_ice_thickness = state.thk[future_ti_model, j, i]
-                                    # check if ice free status changed
-                                if future_ice_thickness <= current_ice_thickness:
-                                        # ice free status did not change, keep the same distances
-                                    pass
-                                else:
-                                        # ice free status changed, recalculate distances
-                                    horizontal, vertical, sign_lastice = _calculate_distance(state, future_ti_model, row, start_cells=start_cells)
-
-                                        # if no ice before and this distance is not worse than before, we keep the old distance
-                                    if sign_at_first_evaluation == -1.0 and horizontal <= horizontals[-1]:
-                                        horizontal = horizontals[-1]
-                                        vertical = verticals[-1]
-                                        
-
-                                        # fill up horizontals and verticals from here and further with the new distances
-                                    horizontals[future_ti_comp+1:] = [horizontal]*(len(horizontals) - future_ti_comp - 1)
-                                    verticals[future_ti_comp+1:] = [vertical]*(len(verticals) - future_ti_comp - 1)
-                                    current_ice_thickness = future_ice_thickness
-                        else:
-                                # index of the most ice
-                            most_ice_index = np.argmax(ice_thickness_through_time) + int(ti_model)
-                            horizontal, vertical, sign_lastice = _calculate_distance(state, most_ice_index, row, start_cells=start_cells)
-                                
-                                # what comparison tool time is that? Here it could be not very exact, because we only save with the comparison tool resolution, not the model resolution...
-                            ti_most_ice_comp = np.where(times <= state.t[most_ice_index])[0][0]
-
-                                # fill up horiontals and verticals from here and further with the new distances
-                            horizontals[ti_most_ice_comp:] = [horizontal]*(len(horizontals) - ti_most_ice_comp)
-                            verticals[ti_most_ice_comp:] = [vertical]*(len(verticals) - ti_most_ice_comp)
+                    # overrun: the feature is under the ice (median signed margin distance < 0, the same ice as in
+                    # the search: lasticecover >= 0) at a model frame from the first evaluation on (also that frame:
+                    # a match by the special case while under the ice there is checked again without it). Re-check at
+                    # each of these frames and keep the worst. Ice margin: the search stops at the ice margin of that
+                    # frame (jumped_over_icemargin), so the worst is the deepest overrun. Ice free: the nearest cell
+                    # ice free since min_age; every overrun removes cells, so a later, smaller overrun can be worse.
+                    model_frames_later = np.arange(ti_model, end_index_model + 1)
+                    overrun_frames = model_frames_later[median_margin_distance(state, start_cells, model_frames_later) < 0]
+                    if len(overrun_frames) > 0 and state.debug_plots != 'none':
+                        plot_ice_thickness_through_time(working_dir=state.working_folder, times=state.t[ti_model:end_index_model+1], ice_thickness_through_time=ice_thickness_through_time, id=row.ID, row_index=index, feature_type=row.pc_cat, year_format=params.get('year_format'))
+                    # misfit as in the score: effective distance, vertical x elevation_factor_weight
+                    elevation_factor = params.get("elevation_factor_weight", 10.0)
+                    worst = np.hypot(horizontal, elevation_factor * vertical)
+                    for ti_overrun in overrun_frames:
+                        horizontal_later, vertical_later, _ = _calculate_distance(state, int(ti_overrun), row, start_cells=start_cells)
+                        # an overrun can only make the misfit worse: keep the larger one, stored from the analysis
+                        # frame at or after this model frame on
+                        if np.hypot(horizontal_later, elevation_factor * vertical_later) > worst:
+                            worst = np.hypot(horizontal_later, elevation_factor * vertical_later)
+                            ti_overrun_comp = np.where(times <= state.t[ti_overrun])[0][0]
+                            horizontals[ti_overrun_comp:] = horizontal_later
+                            verticals[ti_overrun_comp:] = vertical_later
 
                         # now we have the full list of horizontals and verticals from ti to end_index
                     horizontals = np.array(horizontals)
@@ -216,8 +188,6 @@ def _calculate_distance(state, ti, row, first_evaluation=False, start_cells=None
     lasticecover = state.lasticecover[ti]
     cumicefree = state.icefree_cummulative[ti]
     glacier_history = state.glacier_history
-    thk = state.thk[ti]
-    usurf = state.topg + thk
     current_t = state.t[ti]
 
     geometry = row['geometry']
@@ -229,7 +199,7 @@ def _calculate_distance(state, ti, row, first_evaluation=False, start_cells=None
         j, i = start_cells[0]
         # determine if we should make a debug plot
         make_plot = state.debug_plots == 'all' or (state.debug_plots == 'first' and first_evaluation)
-        return _distance_for_point(current_t, i, j, state, lasticecover, cumicefree, usurf, row, glacier_history, first_evaluation, make_plot)
+        return _distance_for_point(current_t, i, j, state, lasticecover, cumicefree, row, glacier_history, first_evaluation, make_plot)
 
     horizontal_distances = []
     vertical_distances = []
@@ -237,7 +207,7 @@ def _calculate_distance(state, ti, row, first_evaluation=False, start_cells=None
     for k, (j, i) in enumerate(start_cells):
         # "first": only the first point of the first evaluation gets a figure
         make_plot = state.debug_plots == 'all' or (state.debug_plots == 'first' and first_evaluation and k == 0)
-        horizontal_distance, vertical_distance, sign_last_ice = _distance_for_point(current_t, i, j, state, lasticecover, cumicefree, usurf, row, glacier_history, first_evaluation, make_plot)
+        horizontal_distance, vertical_distance, sign_last_ice = _distance_for_point(current_t, i, j, state, lasticecover, cumicefree, row, glacier_history, first_evaluation, make_plot)
         horizontal_distances.append(horizontal_distance)
         vertical_distances.append(vertical_distance)
 
@@ -320,13 +290,15 @@ def _special_case_met(state, row, current_t, last_ice, j, i):
                                    min_age, max_age, row['pc_cat'], row['pc_time'])
 
 
-def _distance_for_point(current_t, i, j, state, lasticecover, cumicefree, usurf, row, glacier_history, first_evaluation=False, make_plot=True):
+def _distance_for_point(current_t, i, j, state, lasticecover, cumicefree, row, glacier_history, first_evaluation=False, make_plot=True):
     # Find the closest point in the state
 
     # check if this cell agrees
     last_ice = lasticecover[j, i]
     cum_ice = cumicefree[j, i]
-    elevation = usurf[j, i]
+    # bed elevation (m) of the feature: the vertical distance compares terrain heights, also when the feature or the
+    # found cell is under the ice (the ice thickness over an overrun feature does not count)
+    elevation = state.topg[j, i]
 
     min_age = row['min_age']
     max_age = row['max_age']
@@ -389,7 +361,7 @@ def _distance_for_point(current_t, i, j, state, lasticecover, cumicefree, usurf,
                 ii = cell_i - i  # offset from the start cell
                 jj = cell_j - j
                 new_horizontal_distance = np.sqrt(ii**2 + jj**2) * state.dx
-                new_vertical_distance = abs(usurf[cell_j, cell_i] - elevation)
+                new_vertical_distance = abs(state.topg[cell_j, cell_i] - elevation)
                 vars(state).setdefault("matched_cells", set()).add((int(cell_j), int(cell_i)))
 
                 if make_plot:

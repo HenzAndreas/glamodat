@@ -1,5 +1,5 @@
 """Small synthetic-grid tests for the neighbourhood search in _distance_for_point (via _calculate_distance), and for
-process_features (first evaluation, re-evaluation at the frame with the most ice).
+process_features (first evaluation, re-evaluation at every frame where the feature is overrun).
 
 Each test checks one thing: if the feature cell does not match, does the search go in the right direction
 (towards or away from the ice), skip the cells that do not match, and stop at the first cell that matches for the
@@ -12,7 +12,7 @@ Grid (same for all tests):
   (one cell = 1000 m).
 - With dx = 1000 the search window is +-5 cells (max_search_distance 5000 m), so the padded search window starts at
   row 1 / column 5, not at the grid corner. This also tests the index conversion back to the full grid.
-- topg rises 10 m per column, no ice thickness -> vertical distance = 10 m per column.
+- topg rises 10 m per column -> vertical distance (bed elevation, ice thickness does not count) = 10 m per column.
 - Model frames at ages 11100, 11050, 11000; the evaluated frame is 11000. Window [11040, 11540].
   lasticecover is given per column (the same in every row): negative = ice free since |value| years,
   positive = ice covered since value years (seen from the frame).
@@ -201,7 +201,8 @@ def test_no_match_in_search_area_gives_penalty(search_path):
 #   model frames   11100  11050  11000  10950  10900   (index 0..4)
 #   analysis       11100         11000         10900   (distance_array columns 0..2)
 # Window [11040, 11540] -> first evaluation at 11000 (model index 2, analysis column 1); youngest frame inside the
-# window is 11050. If the feature gets ice later, it is re-evaluated at the model frame with the most ice.
+# window is 11050. At every model frame from the first evaluation on where the feature is under the ice (median signed
+# margin distance < 0, lasticecover >= 0), it is re-evaluated; the worst misfit is kept, from the next analysis frame on.
 # ---------------------------------------------------------------------------------------------------------------------
 
 PF_TIMES = [11100.0, 11050.0, 11000.0, 10950.0, 10900.0]
@@ -237,8 +238,8 @@ def test_process_features_readvance_at_first_frame_is_penalised(search_path, no_
     state = _make_state(PF_TIMES, frames, thk_at_feature=[0, 0, 50, 0, 0])
     horizontal, vertical = _process(state, "ice margin")
     np.testing.assert_array_equal(horizontal, [np.nan, 1000.0, 1000.0])
-    # vertical: surface at the feature = topg 100 + 50 m ice, at column 9 = 90 -> 60 m
-    np.testing.assert_array_equal(vertical, [np.nan, 60.0, 60.0])
+    # vertical: bed elevation at the feature (topg 100; the 50 m of ice on it do not count), at column 9 = 90 -> 10 m
+    np.testing.assert_array_equal(vertical, [np.nan, 10.0, 10.0])
 
 
 def test_process_features_advance_gone_before_first_frame_is_a_match(search_path, no_thickness_plot):
@@ -269,6 +270,77 @@ def test_process_features_most_ice_between_analysis_frames(search_path, no_thick
     state = _make_state(PF_TIMES, frames, thk_at_feature=[0, 0, 0, 30, 0])
     horizontal, vertical = _process(state, "ice free", "long-term deglaciation")
     np.testing.assert_array_equal(horizontal, [np.nan, 0.0, 1000.0])
+
+
+def _overrun_row(ice_columns, free_since=None):
+    """lasticecover row of one frame: ice covered (+20) in ice_columns, ice free since free_since[column] years where
+    given, ice free since 2000 years elsewhere."""
+    row = _columns({c: 20 for c in ice_columns}, default=-2000)
+    for column, years in (free_since or {}).items():
+        row[column] = -years
+    return row
+
+
+def test_overrun_ice_margin_gets_the_distance_to_the_ice_margin_then(search_path, no_thickness_plot):
+    """Ice margin matches at 11000 (ice free since 11300). Overrun at 10950 (ice from column 8, margin 3 cells west of
+    the feature) and less at 10900 (ice from column 9). The search from the overrun feature stops at the first ice-free
+    cell (jumped over the ice margin): 3000 m at 10950, 2000 m at 10900 -> the worst, 3000 m, is kept."""
+    frames = [_columns({}, default=-2000),
+              _columns({COL: -250}, default=-2000),
+              _columns({COL: -300}, default=-2000),                        # 11000: match
+              _overrun_row(range(8, N_COLS)),                              # 10950: overrun, ice from column 8
+              _overrun_row(range(9, N_COLS), free_since={8: 30})]          # 10900: ice from column 9
+    state = _make_state(PF_TIMES, frames)
+    horizontal, vertical = _process(state, "ice margin")
+    np.testing.assert_array_equal(horizontal, [np.nan, 0.0, 3000.0])
+    # vertical: bed elevation at the feature (topg 100) - column 7 (topg 70)
+    np.testing.assert_array_equal(vertical, [np.nan, 0.0, 30.0])
+
+
+def test_ice_margin_that_only_retreats_later_stays_a_match(search_path, no_thickness_plot):
+    """Ice margin matched by the special case at 11000 (margin passed at 11300, small advance after the window, gone
+    again since 11010); later the ice only retreats. A few metres of thk at the feature at 10950 (ignored by
+    lasticecover) do not trigger a re-check any more -> 0 from 11000 on, no search at all."""
+    frames = [_columns({}, default=-2000),
+              _columns({COL: -250}, default=-2000),            # 11050: margin passed at 11300
+              _columns({COL: -10}, default=-2000),             # 11000: ice free again since 11010
+              _columns({COL: -60}, default=-2000),
+              _columns({COL: -110}, default=-2000)]
+    state = _make_state(PF_TIMES, frames, thk_at_feature=[0, 0, 0, 2, 0])
+    horizontal, vertical = _process(state, "ice margin")
+    np.testing.assert_array_equal(horizontal, [np.nan, 0.0, 0.0])
+    assert search_path == []
+
+
+def test_ice_free_miss_that_gets_worse_later(search_path, no_thickness_plot):
+    """Long-term deglaciation, feature under the ice at 11000 (ice from column 10): nearest cell ice free since min_age
+    is column 9 -> 1000 m. The ice advances to column 8 at 10950 -> column 7 -> 3000 m, kept from 10900 on (at 10900
+    columns 8 and 9 are only ice free since 10920, too young -> also 3000 m)."""
+    frames = [_columns({}, default=-2000),
+              _columns({}, default=-2000),
+              _overrun_row(range(10, N_COLS)),                                  # 11000: miss, 1000 m
+              _overrun_row(range(8, N_COLS)),                                   # 10950: further advance
+              _overrun_row(range(10, N_COLS), free_since={8: 20, 9: 20})]       # 10900: back to column 10
+    state = _make_state(PF_TIMES, frames)
+    horizontal, vertical = _process(state, "ice free", "long-term deglaciation")
+    np.testing.assert_array_equal(horizontal, [np.nan, 1000.0, 3000.0])
+
+
+def test_ice_free_overrun_twice_keeps_the_worst_not_the_deepest(search_path, no_thickness_plot):
+    """Long-term deglaciation, match at 11000. Overrun twice:
+    10950: ice from column 9 (deepest overrun, margin -2000 m): nearest cell ice free since min_age is column 8 -> 2000 m.
+    10900: ice at the feature and at column 8 (a side tongue), column 9 free only since 10930 (margin -1000 m, the
+           smaller overrun): columns 9 and 8 do not count any more -> column 7, 3000 m.
+    The later, smaller overrun gives the larger misfit; it is kept (checking only the deepest overrun would give 2000)."""
+    frames = [_columns({}, default=-2000),
+              _columns({}, default=-2000),
+              _columns({}, default=-2000),                                       # 11000: match
+              _overrun_row(range(9, N_COLS)),                                     # 10950: ice from column 9
+              _overrun_row([8] + list(range(10, N_COLS)), free_since={9: 30})]    # 10900: feature and column 8
+    state = _make_state(PF_TIMES, frames)
+    horizontal, vertical = _process(state, "ice free", "long-term deglaciation")
+    np.testing.assert_array_equal(horizontal, [np.nan, 0.0, 3000.0])
+    np.testing.assert_array_equal(vertical, [np.nan, 0.0, 30.0])
 
 
 # ---------------------------------------------------------------------------------------------------------------------
